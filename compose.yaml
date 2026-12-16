@@ -1,0 +1,20 @@
+services:
+  cargo:
+    build: .
+    ports:
+      - "127.0.0.1:${PORT:-8765}:8000"
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - cargo:/data
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    logging:
+      options: {max-size: "5m", max-file: "2"}
+volumes:
+  cargo:
