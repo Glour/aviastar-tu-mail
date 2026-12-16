@@ -13,7 +13,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request, Response, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, SecretStr
 from sqlalchemy import (
@@ -256,11 +257,26 @@ async def lifespan(api):
         t.join(2)
 
 
-api = FastAPI(title="Авиастар-ТУ Mail", lifespan=lifespan)
+if os.getenv("SECURE_COOKIE") == "1" and not PASSWORD:
+    raise RuntimeError("Set DEMO_PASSWORD before enabling HTTPS mode")
+
+api = FastAPI(
+    title="Авиастар-ТУ Mail",
+    lifespan=lifespan,
+    openapi_url=None if os.getenv("SECURE_COOKIE") == "1" else "/openapi.json",
+)
+
+
+@api.exception_handler(RequestValidationError)
+async def validation_error(_request, _error):
+    # Avoid echoing invalid input such as a password or a private letter.
+    return JSONResponse(
+        status_code=422, content={"detail": "Проверьте заполненные поля"}
+    )
 
 
 # Single-process demo. Tokens expire on logout, after 12 hours or on restart.
-COOKIE = "aviastar_session"
+COOKIE = os.getenv("SESSION_COOKIE_NAME", "aviastar_session")
 SESSION_TTL = 12 * 3600
 sessions: dict[str, float] = {}
 
@@ -341,6 +357,15 @@ async def access(request: Request, call_next):
     response = await call_next(request)
     response.headers["Cache-Control"] = "no-store"
     response.headers["X-Frame-Options"] = "DENY"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    if path in ("/", "/index.html"):
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; "
+            "form-action 'self'; object-src 'none'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data:"
+        )
     return response
 
 
@@ -527,6 +552,7 @@ def diagnostics():
         cloud_available=ai.cloud_available(),
         model=ai.MODEL if ai.MODE != "rules" else "Локальные правила",
         address=inbox.ADDRESS if inbox.HOST else "",
+        subject_tag=inbox.SUBJECT_TAG if inbox.HOST else "",
         total=len(times),
         retention=RETENTION,
         average=round(sum(times) / len(times), 2) if times else None,

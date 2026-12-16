@@ -67,6 +67,7 @@ type Info = {
   model: string;
   imap: string;
   address: string;
+  subject_tag: string;
   last_sync: number;
   total: number;
   average: number;
@@ -110,7 +111,7 @@ async function request(
   method = body === undefined ? "GET" : "POST",
 ) {
   const form = body instanceof FormData;
-  const response = await fetch("/api/" + path, {
+  const response = await fetch("api/" + path, {
     method,
     headers: form
       ? { "X-Cargo": "1" }
@@ -411,9 +412,7 @@ function App({
   useEffect(() => {
     let lastEvent = 0;
     const stream =
-      typeof EventSource !== "undefined"
-        ? new EventSource("/api/events")
-        : null;
+      typeof EventSource !== "undefined" ? new EventSource("api/events") : null;
     const initial = setTimeout(refresh, stream ? 800 : 0);
     if (stream) {
       stream.onmessage = () => {
@@ -622,11 +621,20 @@ function App({
             info?.mode === "responses" ||
             (canLogout && info?.mode === "local")) && (
             <div className="notice">
-              {offline
-                ? "Нет связи с сервером"
-                : info?.mode === "local"
-                  ? "Общий демоящик. Используйте только тестовые письма. Новые письма обрабатываются на сервере локально."
-                  : "Демо для тестовых писем. Тема и текст передаются в OpenAI. Все участники видят общую переписку."}
+              {offline ? (
+                "Нет связи с сервером"
+              ) : info?.subject_tag ? (
+                <>
+                  Для проверки отправьте тестовое письмо на{" "}
+                  <strong>{info.address}</strong>. Добавьте в тему{" "}
+                  <strong>{info.subject_tag}</strong>. Используйте только
+                  вымышленные данные.
+                </>
+              ) : info?.mode === "local" ? (
+                "Общий демоящик. Используйте только тестовые письма. Новые письма обрабатываются на сервере локально."
+              ) : (
+                "Демо для тестовых писем. Тема и текст передаются в OpenAI. Все участники видят общую переписку."
+              )}
             </div>
           )}
           <div className="bar">
@@ -688,7 +696,7 @@ function App({
                 </button>
               </div>
             ) : page === 1 ? (
-              <a href="/api/export">
+              <a href="api/export">
                 <Download />
                 Экспорт всех в CSV
               </a>

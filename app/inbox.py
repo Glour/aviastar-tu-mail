@@ -13,6 +13,9 @@ HOST = os.getenv("IMAP_HOST", "")
 USER = os.getenv("IMAP_USER", "")
 ADDRESS = os.getenv("MAIL_ADDRESS", USER)
 MAX_BYTES = 1_000_000
+SUBJECT_TAG = os.getenv("IMAP_SUBJECT_TAG", "").strip()
+if SUBJECT_TAG and not re.fullmatch(r"[a-zA-Z0-9_-]{3,48}", SUBJECT_TAG):
+    raise ValueError("Invalid IMAP_SUBJECT_TAG")
 
 
 class Letter(BaseModel):
@@ -95,7 +98,10 @@ def poll(cursor, save, *, stop=None, connected=None):
 
 def fetch_new(box, epoch, cursor, save):
     last = cursor(epoch)
-    ok, data = box.uid("SEARCH", None, f"UID {last + 1}:*")
+    criteria = f"UID {last + 1}:*"
+    if SUBJECT_TAG:
+        criteria += f' SUBJECT "{SUBJECT_TAG}"'
+    ok, data = box.uid("SEARCH", None, criteria)
     if ok != "OK":
         raise ValueError("search")
     for uid in sorted(int(v) for v in data[0].split() if int(v) > last)[:25]:
@@ -107,6 +113,8 @@ def fetch_new(box, epoch, cursor, save):
         header, blob = next(r for r in rows if isinstance(r, tuple))
         try:
             letter, mid, refs = parse(blob)
+            if SUBJECT_TAG and SUBJECT_TAG.lower() not in letter.subject.lower():
+                continue
             stamp = re.search(rb'INTERNALDATE "([^"]+)"', header)
             if stamp:
                 letter.received = datetime.strptime(

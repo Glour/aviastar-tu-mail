@@ -449,3 +449,31 @@ def test_events_close_on_logout(monkeypatch):
         assert await anext(stream, None) is None
 
     asyncio.run(read())
+
+
+def test_private_validation_and_headers(client, monkeypatch):
+    monkeypatch.setattr(main, "PASSWORD", "test")
+    r = client.post("/api/login", json={"password": "do-not-echo"})
+    assert r.status_code == 422 and "do-not-echo" not in r.text
+    r = client.get("/api/session")
+    assert r.headers["cache-control"] == "no-store"
+    assert r.headers["x-content-type-options"] == "nosniff"
+    assert r.headers["referrer-policy"] == "no-referrer"
+
+
+def test_subject_filter(monkeypatch):
+    monkeypatch.setattr(inbox, "SUBJECT_TAG", "TEST-123")
+    accepted = []
+
+    class FakeMailbox:
+        def uid(self, command, *args):
+            if command == "SEARCH":
+                assert args[-1] == 'UID 1:* SUBJECT "TEST-123"'
+                return "OK", [b"1 2"]
+            subject = b"private" if args[0] == "1" else b"Re: test-123"
+            return "OK", [(b"", b"Subject: " + subject + b"\r\n\r\nBody")]
+
+    inbox.fetch_new(
+        FakeMailbox(), "demo", lambda _: 0, lambda *args: accepted.append(args[1])
+    )
+    assert accepted == [2]
