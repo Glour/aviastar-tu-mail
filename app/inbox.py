@@ -71,7 +71,7 @@ def parse(blob):
     return letter, str(msg.get("message-id", "")).strip(), refs
 
 
-def poll(cursor, save):
+def poll(cursor, save, *, stop=None, connected=None):
     # UIDVALIDITY identifies the mailbox generation. Never mark messages as read.
     with imaplib.IMAP4_SSL(
         HOST,
@@ -83,24 +83,35 @@ def poll(cursor, save):
         if box.select("INBOX", readonly=True)[0] != "OK":
             raise ValueError("INBOX")
         epoch = box.response("UIDVALIDITY")[1][0].decode()
-        last = cursor(epoch)
-        ok, data = box.uid("SEARCH", None, f"UID {last + 1}:*")
+        while True:
+            fetch_new(box, epoch, cursor, save)
+            if stop is None:
+                return
+            if connected:
+                connected()
+            if stop.wait(2):
+                return
+
+
+def fetch_new(box, epoch, cursor, save):
+    last = cursor(epoch)
+    ok, data = box.uid("SEARCH", None, f"UID {last + 1}:*")
+    if ok != "OK":
+        raise ValueError("search")
+    for uid in sorted(int(v) for v in data[0].split() if int(v) > last)[:25]:
+        ok, rows = box.uid(
+            "FETCH", str(uid), f"(BODY.PEEK[]<0.{MAX_BYTES + 1}> INTERNALDATE)"
+        )
         if ok != "OK":
-            raise ValueError("search")
-        for uid in sorted(int(v) for v in data[0].split() if int(v) > last)[:25]:
-            ok, rows = box.uid(
-                "FETCH", str(uid), f"(BODY.PEEK[]<0.{MAX_BYTES + 1}> INTERNALDATE)"
-            )
-            if ok != "OK":
-                raise ValueError("fetch")
-            header, blob = next(r for r in rows if isinstance(r, tuple))
-            try:
-                letter, mid, refs = parse(blob)
-                stamp = re.search(rb'INTERNALDATE "([^"]+)"', header)
-                if stamp:
-                    letter.received = datetime.strptime(
-                        stamp[1].decode().strip(), "%d-%b-%Y %H:%M:%S %z"
-                    )
-                save(epoch, uid, letter, mid, refs)
-            except (ValueError, LookupError, UnicodeError):
-                save(epoch, uid, None, "", [])
+            raise ValueError("fetch")
+        header, blob = next(r for r in rows if isinstance(r, tuple))
+        try:
+            letter, mid, refs = parse(blob)
+            stamp = re.search(rb'INTERNALDATE "([^"]+)"', header)
+            if stamp:
+                letter.received = datetime.strptime(
+                    stamp[1].decode().strip(), "%d-%b-%Y %H:%M:%S %z"
+                )
+            save(epoch, uid, letter, mid, refs)
+        except (ValueError, LookupError, UnicodeError):
+            save(epoch, uid, None, "", [])

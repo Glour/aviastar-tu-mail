@@ -3,6 +3,7 @@ import { Presence } from "@radix-ui/react-presence";
 import { Provider as TooltipProvider } from "@radix-ui/react-tooltip";
 import { MailPreview, Menu, MetricIcon } from "./controls";
 import { useEffect, useLayoutEffect, useState, useRef, Fragment } from "react";
+import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import {
   Eye,
@@ -324,6 +325,26 @@ function useTabIndicator(page: number) {
   return ref;
 }
 
+let slideId = 0;
+function slide(area: "page" | "list", direction: number, update: () => void) {
+  if (!direction || matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    update();
+    return;
+  }
+  const root = document.documentElement;
+  root.dataset.direction = direction > 0 ? "forward" : "back";
+  if (!document.startViewTransition) {
+    update();
+    return;
+  }
+  const id = ++slideId;
+  root.dataset.slide = area;
+  const transition = document.startViewTransition(() => flushSync(update));
+  transition.finished.finally(() => {
+    if (id === slideId) delete root.dataset.slide;
+  });
+}
+
 function App({
   canLogout,
   onLogout,
@@ -356,18 +377,72 @@ function App({
   const orders = rows.filter((r) => r.fields?.category === "new_request");
   const names = ["Входящие", "Заявки", "Настройки"];
   const icons = [Inbox, Package, Settings2];
-  function refresh() {
-    return Promise.all([request("mail"), request("status")])
-      .then(([r, i]) => {
-        setRows(r);
-        setInfo(i);
-        setOffline(false);
-      })
-      .catch(() => setOffline(true));
+  const lastIds = useRef<Set<number> | null>(null);
+  const sequence = useRef(0);
+  const applied = useRef(0);
+  const [arrivals, setArrivals] = useState<number[]>([]);
+  useEffect(() => {
+    if (!arrivals.length) return;
+    const timeout = setTimeout(() => setArrivals([]), 8000);
+    return () => clearTimeout(timeout);
+  }, [arrivals]);
+
+  async function refresh() {
+    const id = ++sequence.current;
+    try {
+      const data: { rows: Row[]; info: Info } = await request("dashboard");
+      if (id <= applied.current) return;
+      applied.current = id;
+      const previous = lastIds.current;
+      if (previous) {
+        const incoming = data.rows.filter(
+          (r) => r.source === "IMAP" && !previous.has(r.id),
+        );
+        if (incoming.length) setArrivals(incoming.map((r) => r.id));
+      }
+      lastIds.current = new Set(data.rows.map((r) => r.id));
+      setRows(data.rows);
+      setInfo(data.info);
+      setOffline(false);
+    } catch {
+      if (id === sequence.current) setOffline(true);
+    }
   }
   useEffect(() => {
-    refresh();
-    const id = setInterval(refresh, 3000);
+    let lastEvent = 0;
+    const stream =
+      typeof EventSource !== "undefined"
+        ? new EventSource("/api/events")
+        : null;
+    const initial = setTimeout(refresh, stream ? 800 : 0);
+    if (stream) {
+      stream.onmessage = () => {
+        clearTimeout(initial);
+        lastEvent = Date.now();
+        refresh();
+      };
+      stream.onerror = () => {
+        lastEvent = 0;
+      };
+      stream.addEventListener("expired", () => {
+        stream.close();
+        window.dispatchEvent(new Event("session-ended"));
+      });
+    }
+    const resume = () => {
+      if (!document.hidden) refresh();
+    };
+    document.addEventListener("visibilitychange", resume);
+    window.addEventListener("online", resume);
+    // Keep the inbox live even if a proxy interrupts or buffers the stream.
+    const id = setInterval(() => {
+      if (
+        !stream ||
+        stream.readyState !== EventSource.OPEN ||
+        Date.now() - lastEvent > 12000
+      )
+        refresh();
+    }, 4000);
     const close = (e: KeyboardEvent) => {
       if (
         e.key === "Escape" &&
@@ -379,6 +454,11 @@ function App({
     window.addEventListener("keydown", close);
     return () => {
       clearInterval(id);
+      clearTimeout(initial);
+      stream?.close();
+      applied.current = ++sequence.current;
+      document.removeEventListener("visibilitychange", resume);
+      window.removeEventListener("online", resume);
       window.removeEventListener("keydown", close);
     };
   }, []);
@@ -406,6 +486,13 @@ function App({
     setFilter("");
     setDay("");
     setModal(0);
+  }
+  function switchPage(n: number) {
+    slide("page", n - page, () => go(n));
+  }
+  function selectCard(index: number) {
+    const current = cats.findIndex((cat) => cat === filter) + 1;
+    slide("list", index - current, () => setFilter(cats[index - 1] || ""));
   }
   function open(r: Row) {
     setModal(r.id);
@@ -476,7 +563,7 @@ function App({
             <span>
               <Plane /> Грузовые авиаперевозки <em>Демо</em>
             </span>
-            <button onClick={() => go(2)}>
+            <button onClick={() => switchPage(2)}>
               <CircleDot />{" "}
               {offline
                 ? "Нет связи"
@@ -486,7 +573,7 @@ function App({
                     : info.model
                   : "Подключение"}
             </button>
-            <button onClick={() => go(2)}>
+            <button onClick={() => switchPage(2)}>
               <Mail /> Почта · {info?.imap}
             </button>
             {canLogout && (
@@ -504,7 +591,7 @@ function App({
         <div className="wrap navigation">
           <button
             className="logo"
-            onClick={() => go(0)}
+            onClick={() => switchPage(0)}
             aria-label="Авиастар-ТУ Mail"
           >
             <Brand />
@@ -517,7 +604,7 @@ function App({
                   key={n}
                   className={page === i ? "active" : ""}
                   aria-current={page === i ? "page" : undefined}
-                  onClick={() => go(i)}
+                  onClick={() => switchPage(i)}
                 >
                   <Icon />
                   {n}
@@ -575,6 +662,22 @@ function App({
                     });
                   }}
                 />
+                {info?.address && (
+                  <button
+                    className="copy-address"
+                    title="Скопировать адрес"
+                    onClick={() =>
+                      run(async () => {
+                        await navigator.clipboard.writeText(info.address);
+                        setToast("Адрес скопирован");
+                      })
+                    }
+                  >
+                    <Mail />
+                    <span>{info.address}</span>
+                    <Copy />
+                  </button>
+                )}
                 <button onClick={() => file.current?.click()}>
                   <Upload />
                   Импорт
@@ -607,7 +710,7 @@ function App({
                             : "")
                         }
                         aria-pressed={filter === (cats[i - 1] || "")}
-                        onClick={() => setFilter(cats[i - 1] || "")}
+                        onClick={() => selectCard(i)}
                       >
                         <i>
                           <MetricIcon index={i} />
@@ -621,20 +724,6 @@ function App({
                   },
                 )}
               </div>
-              {info?.address && (
-                <button
-                  onClick={() =>
-                    run(async () => {
-                      await navigator.clipboard.writeText(info.address);
-                      setToast("Адрес скопирован");
-                    })
-                  }
-                >
-                  <Mail />
-                  {info.address}
-                  <Copy />
-                </button>
-              )}
             </>
           )}
           {page !== 2 ? (
@@ -683,155 +772,169 @@ function App({
                   </button>
                 )}
               </div>
-              {!shown.length ? (
-                <div className="empty">
-                  <i>
-                    <Inbox size={32} />
-                  </i>
-                  <h2>
-                    {rows.length
-                      ? "Ничего не найдено"
-                      : "Здесь появятся входящие письма"}
-                  </h2>
-                  <p>
-                    {rows.length
-                      ? "Проверьте фильтры или добавьте письмо"
-                      : "Начните с десяти примеров или добавьте своё письмо"}
-                  </p>
-                  <button
-                    className="primary"
-                    onClick={rows.length ? () => go(0) : examples}
-                  >
-                    {rows.length ? "Ко всем письмам" : "Загрузить 10 примеров"}
-                    <ArrowRight />
-                  </button>
-                </div>
-              ) : (
-                <div className="tablewrap">
-                  <table>
-                    <thead>
-                      <tr>
-                        {(page
-                          ? [
-                              "Заявка",
-                              "Маршрут",
-                              "Вылет",
-                              "Груз",
-                              "Вес, кг",
-                              "Статус",
-                              "",
-                            ]
-                          : [
-                              "Письмо",
-                              "Категория",
-                              "Маршрут",
-                              "Вес, кг",
-                              "Статус",
-                              "",
-                            ]
-                        ).map((x) => (
-                          <th key={x}>{x}</th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody key={[filter, state, day].join("|")}>
-                      {shown.map((r) => {
-                        const f = r.fields;
-                        return (
-                          <tr key={r.id} onClick={() => open(r)}>
-                            <td>
-                              <MailPreview
-                                sender={r.sender || r.source + " · № " + r.id}
-                                subject={r.subject}
-                                body={r.body}
-                              >
-                                <button className="subject">
-                                  <i>{page ? <Package /> : <Mail />}</i>
-                                  <div>
-                                    <strong>
-                                      {page ? "№ " + r.id : title(r)}
-                                    </strong>
-                                    <p>
-                                      {r.sender || r.source} ·{" "}
-                                      {r.received
-                                        ? format(r.received)
-                                        : "№ " + r.id}
-                                    </p>
-                                  </div>
-                                </button>
-                              </MailPreview>
-                            </td>
-                            {!page && (
+              <div className="mail-results" key={filter}>
+                {!shown.length ? (
+                  <div className="empty">
+                    <i>
+                      <Inbox size={32} />
+                    </i>
+                    <h2>
+                      {rows.length
+                        ? "Ничего не найдено"
+                        : "Здесь появятся входящие письма"}
+                    </h2>
+                    <p>
+                      {rows.length
+                        ? "Проверьте фильтры или добавьте письмо"
+                        : "Начните с десяти примеров или добавьте своё письмо"}
+                    </p>
+                    <button
+                      className="primary"
+                      onClick={rows.length ? () => go(0) : examples}
+                    >
+                      {rows.length
+                        ? "Ко всем письмам"
+                        : "Загрузить 10 примеров"}
+                      <ArrowRight />
+                    </button>
+                  </div>
+                ) : (
+                  <div className="tablewrap">
+                    <table>
+                      <thead>
+                        <tr>
+                          {(page
+                            ? [
+                                "Заявка",
+                                "Маршрут",
+                                "Вылет",
+                                "Груз",
+                                "Вес, кг",
+                                "Статус",
+                                "",
+                              ]
+                            : [
+                                "Письмо",
+                                "Категория",
+                                "Маршрут",
+                                "Вес, кг",
+                                "Статус",
+                                "",
+                              ]
+                          ).map((x) => (
+                            <th key={x}>{x}</th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody key={[filter, state, day].join("|")}>
+                        {shown.map((r) => {
+                          const f = r.fields;
+                          return (
+                            <tr
+                              key={r.id}
+                              className={
+                                arrivals.includes(r.id)
+                                  ? "just-arrived"
+                                  : undefined
+                              }
+                              onClick={() => open(r)}
+                            >
                               <td>
-                                {f ? (
-                                  <span className={"pill " + f.category}>
-                                    {labels[f.category]}
-                                  </span>
+                                <MailPreview
+                                  sender={r.sender || r.source + " · № " + r.id}
+                                  subject={r.subject}
+                                  body={r.body}
+                                >
+                                  <button className="subject">
+                                    <i>{page ? <Package /> : <Mail />}</i>
+                                    <div>
+                                      <strong>
+                                        {page ? "№ " + r.id : title(r)}
+                                      </strong>
+                                      <p>
+                                        {r.sender || r.source} ·{" "}
+                                        {r.received
+                                          ? format(r.received)
+                                          : "№ " + r.id}
+                                      </p>
+                                    </div>
+                                  </button>
+                                </MailPreview>
+                              </td>
+                              {!page && (
+                                <td>
+                                  {f ? (
+                                    <span className={"pill " + f.category}>
+                                      {labels[f.category]}
+                                    </span>
+                                  ) : (
+                                    "—"
+                                  )}
+                                </td>
+                              )}
+                              <td>
+                                {f?.origin || f?.destination ? (
+                                  <div className="route">
+                                    {f.origin || "?"} <ArrowRight size={14} />{" "}
+                                    {f.destination || "?"}
+                                  </div>
                                 ) : (
                                   "—"
                                 )}
                               </td>
-                            )}
-                            <td>
-                              {f?.origin || f?.destination ? (
-                                <div className="route">
-                                  {f.origin || "?"} <ArrowRight size={14} />{" "}
-                                  {f.destination || "?"}
-                                </div>
-                              ) : (
-                                "—"
-                              )}
-                            </td>
-                            {page === 1 && (
-                              <>
-                                <td>
-                                  {r.start
-                                    ? format(r.start)
-                                    : f?.departure || "—"}
-                                </td>
-                                <td>{f?.cargo || "—"}</td>
-                              </>
-                            )}
-                            <td>
-                              {f?.weight_kg ? (
+                              {page === 1 && (
                                 <>
-                                  {num(f.weight_kg)}
-                                  <span className="mobileunit"> кг</span>
+                                  <td>
+                                    {r.start
+                                      ? format(r.start)
+                                      : f?.departure || "—"}
+                                  </td>
+                                  <td>{f?.cargo || "—"}</td>
                                 </>
-                              ) : (
-                                "—"
                               )}
-                            </td>
-                            <td>
-                              <span
-                                key={status(r)}
-                                className={pending(r) ? "stat pending" : "stat"}
-                              >
+                              <td>
+                                {f?.weight_kg ? (
+                                  <>
+                                    {num(f.weight_kg)}
+                                    <span className="mobileunit"> кг</span>
+                                  </>
+                                ) : (
+                                  "—"
+                                )}
+                              </td>
+                              <td>
                                 <span
+                                  key={status(r)}
                                   className={
-                                    "dot " +
-                                    (pending(r)
-                                      ? ""
-                                      : r.state === "error"
-                                        ? "red"
-                                        : status(r) === "На проверку"
-                                          ? "amber"
-                                          : "green")
+                                    pending(r) ? "stat pending" : "stat"
                                   }
-                                />
-                                {status(r)}
-                              </span>
-                            </td>
-                            <td>
-                              <ChevronRight size={16} />
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              )}
+                                >
+                                  <span
+                                    className={
+                                      "dot " +
+                                      (pending(r)
+                                        ? ""
+                                        : r.state === "error"
+                                          ? "red"
+                                          : status(r) === "На проверку"
+                                            ? "amber"
+                                            : "green")
+                                    }
+                                  />
+                                  {status(r)}
+                                </span>
+                              </td>
+                              <td>
+                                <ChevronRight size={16} />
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
               <footer>
                 Показано {shown.length} из {page ? orders.length : rows.length}
                 <span>Хранение · {info?.retention} дн.</span>
@@ -1171,6 +1274,24 @@ function App({
           </section>
         </div>
       </Presence>
+      {!!arrivals.length && !toastOpen && (
+        <div className="toast arrival" role="status">
+          <Mail />{" "}
+          {arrivals.length === 1
+            ? "Новое письмо"
+            : "Новых писем · " + arrivals.length}
+          {!dialogOpen && (
+            <button
+              onClick={() => {
+                go(0);
+                window.scrollTo({ top: 0 });
+              }}
+            >
+              Показать
+            </button>
+          )}
+        </div>
+      )}
       <Presence present={toastOpen}>
         <div
           role="status"

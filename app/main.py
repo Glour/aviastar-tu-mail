@@ -1,3 +1,4 @@
+import asyncio
 import csv
 import hashlib
 import io
@@ -12,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request, Response, UploadFile
+from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, SecretStr
 from sqlalchemy import (
@@ -22,6 +24,7 @@ from sqlalchemy import (
     Integer,
     String,
     create_engine,
+    event,
     select,
     update,
     delete,
@@ -74,6 +77,26 @@ class Counter(Base):
     value = Column(Integer)
 
 
+# One process owns the IMAP reader, analysis worker and all browser sessions.
+# Notify subscribers only once the write is committed, never on a rollback.
+mail_revision = 0
+
+
+@event.listens_for(Session, "after_flush")
+def mark_mail_change(session, _context):
+    if any(
+        isinstance(obj, Mail) for obj in session.new | session.dirty | session.deleted
+    ):
+        session.info["mail_changed"] = True
+
+
+@event.listens_for(Session, "after_commit")
+def publish_change(session):
+    global mail_revision
+    if session.info.pop("mail_changed", False):
+        mail_revision += 1
+
+
 def today():
     return datetime.now(timezone.utc).date().isoformat()
 
@@ -121,14 +144,17 @@ def save(epoch, uid, letter, mid, refs):
         s.merge(Counter(name=cursor_name(epoch), value=uid))
 
 
+def imap_connected():
+    status.update(imap="Подключена", last_sync=time.time())
+
+
 def sync(stop):
     while not stop.is_set():
         try:
-            inbox.poll(cursor, save)
-            status.update(imap="Подключена", last_sync=time.time())
+            inbox.poll(cursor, save, stop=stop, connected=imap_connected)
         except Exception as e:
             status["imap"] = "Ошибка подключения · " + type(e).__name__
-        stop.wait(30)
+            stop.wait(5)
 
 
 def take():
@@ -199,6 +225,7 @@ def cleanup():
         if ids:
             s.execute(update(Mail).where(Mail.linked.in_(ids)).values(linked=None))
             s.execute(delete(Mail).where(Mail.id.in_(ids)))
+            s.info["mail_changed"] = True
 
 
 def worker(stop):
@@ -503,6 +530,34 @@ def diagnostics():
         total=len(times),
         retention=RETENTION,
         average=round(sum(times) / len(times), 2) if times else None,
+    )
+
+
+@api.get("/api/dashboard")
+def dashboard():
+    return {"rows": listing(), "info": diagnostics()}
+
+
+async def updates(request):
+    previous = None
+    heartbeat = 0
+    while authenticated(request):
+        current = mail_revision
+        if current != previous or time.monotonic() >= heartbeat:
+            # No message content, credentials or sender details in the stream.
+            yield f"data: {current}\n\n"
+            previous = current
+            heartbeat = time.monotonic() + 8
+        await asyncio.sleep(0.35)
+    yield "event: expired\ndata: logout\n\n"
+
+
+@api.get("/api/events")
+async def events(request: Request):
+    return StreamingResponse(
+        updates(request),
+        media_type="text/event-stream",
+        headers={"X-Accel-Buffering": "no"},
     )
 
 

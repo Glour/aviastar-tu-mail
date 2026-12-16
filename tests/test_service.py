@@ -206,7 +206,15 @@ def test_login_logout(client, monkeypatch):
         "enabled": True,
         "authenticated": False,
     }
-    for path in ("/api/mail", "/api/export", "/docs", "/openapi.json", "/api/status"):
+    for path in (
+        "/api/events",
+        "/api/dashboard",
+        "/api/mail",
+        "/api/export",
+        "/docs",
+        "/openapi.json",
+        "/api/status",
+    ):
         response = client.get(path)
         assert (
             response.status_code == 401 and "WWW-Authenticate" not in response.headers
@@ -405,3 +413,39 @@ def test_cloud_retry_is_explicit(client, monkeypatch):
     drain()
     assert "лимит" in rows(client)[0]["reason"]
     assert calls == ["/v1/responses"]
+
+
+def test_mail_revision_and_dashboard(client):
+    start = main.mail_revision
+    assert (
+        client.post(
+            "/api/import", files={"file": ("bad.json", b'["valid",{}]')}
+        ).status_code
+        == 422
+    )
+    assert main.mail_revision == start
+    main.save("test", 1, inbox.Letter(body=cases[0][0]), "<event>", [])
+    assert main.mail_revision > start
+    drain()
+    data = client.get("/api/dashboard").json()
+    assert data["rows"][0]["fields"]["weight_kg"] == 12000
+    assert data["info"]["total"] == 1
+    latest = main.mail_revision
+    main.save("test", 2, inbox.Letter(body=cases[0][0]), "<event>", [])
+    assert main.mail_revision == latest
+
+
+def test_events_close_on_logout(monkeypatch):
+    import asyncio
+    from starlette.requests import Request
+
+    async def read():
+        request = Request({"type": "http", "headers": []})
+        monkeypatch.setattr(main, "PASSWORD", "")
+        stream = main.updates(request)
+        assert await anext(stream) == f"data: {main.mail_revision}\n\n"
+        monkeypatch.setattr(main, "PASSWORD", "enabled")
+        assert "event: expired" in await anext(stream)
+        assert await anext(stream, None) is None
+
+    asyncio.run(read())
