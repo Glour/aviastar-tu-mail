@@ -1,0 +1,61 @@
+services:
+  cargo:
+    environment:
+      MODE: local
+      MODEL: qwen3-4b-instruct-2507
+      LOCAL_URL: http://qwen:8080/v1
+      NO_THINK: "0"
+    networks: [default, localmodel]
+    depends_on:
+      qwen:
+        condition: service_healthy
+  qwen:
+    image: ghcr.io/ggml-org/llama.cpp@sha256:e3f7294ef852457f7eaebcd34bf021e26a5d3433d5f8f01183787debd3e109ca
+    command:
+      - "--model"
+      - "/models/qwen.gguf"
+      - "--alias"
+      - "qwen3-4b-instruct-2507"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8080"
+      - "--threads"
+      - "2"
+      - "--threads-batch"
+      - "2"
+      - "--parallel"
+      - "1"
+      - "--ctx-size"
+      - "4096"
+      - "--batch-size"
+      - "256"
+      - "--ubatch-size"
+      - "128"
+      - "--cache-ram"
+      - "0"
+      - "--sleep-idle-seconds"
+      - "120"
+      - "--log-disable"
+    volumes:
+      - type: bind
+        source: ./models/qwen.gguf
+        target: /models/qwen.gguf
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [localmodel]
+    mem_limit: 3200m
+    memswap_limit: 3200m
+    cpus: 2
+    cpu_shares: 256
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    logging:
+      options: {max-size: "2m", max-file: "2"}
+networks:
+  localmodel:
+    internal: true

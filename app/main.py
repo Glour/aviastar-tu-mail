@@ -13,6 +13,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request, Response, UploadFile
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, SecretStr
 from sqlalchemy import (
     case,
     JSON,
@@ -135,7 +136,9 @@ def take():
         m = s.scalar(select(Mail).where(Mail.state == "queued").order_by(Mail.id))
         if not m:
             return
-        if ai.MODE in ("openai", "responses"):
+        # Keep the explicit selection across restarts without changing the mailbox default.
+        cloud = m.model == "responses"
+        if cloud or ai.MODE in ("openai", "responses"):
             count = s.get(Counter, today()) or Counter(name=today(), value=0)
             if count.value >= LIMIT:
                 m.state = "error"
@@ -144,17 +147,17 @@ def take():
             count.value += 1
             s.add(count)
         m.state = "processing"
-        return m.id, (m.letter["subject"] + "\n" + m.letter["body"]).strip()
+        return m.id, (m.letter["subject"] + "\n" + m.letter["body"]).strip(), cloud
 
 
 def process():
     task = take()
     if not task:
         return False
-    ident, text = task
+    ident, text, cloud = task
     start = time.monotonic()
     try:
-        fields, evidence, reason, _ = ai.analyze(text)
+        fields, evidence, reason, _ = ai.analyze(text, cloud=cloud)
     except Exception as e:
         with lock, Session(db) as s, s.begin():
             m = s.get(Mail, ident)
@@ -165,7 +168,10 @@ def process():
         m = s.get(Mail, ident)
         m.elapsed = round(time.monotonic() - start, 3)
         m.fields = fields.model_dump()
-        m.model = ai.MODE if ai.MODE == "rules" else ai.MODE + " / " + ai.MODEL
+        if cloud:
+            m.model = "responses / " + ai.RESPONSES_MODEL
+        else:
+            m.model = ai.MODE if ai.MODE == "rules" else ai.MODE + " / " + ai.MODEL
         m.evidence = evidence
         m.reason = reason
         m.state = "ready"
@@ -226,19 +232,77 @@ async def lifespan(api):
 api = FastAPI(title="Авиастар-ТУ Mail", lifespan=lifespan)
 
 
+# Single-process demo. Tokens expire on logout, after 12 hours or on restart.
+COOKIE = "aviastar_session"
+SESSION_TTL = 12 * 3600
+sessions: dict[str, float] = {}
+
+
+class Login(BaseModel):
+    username: str
+    password: SecretStr
+
+
+def session_id(request):
+    return hashlib.sha256(request.cookies.get(COOKIE, "").encode()).hexdigest()
+
+
+def authenticated(request):
+    return not PASSWORD or sessions.get(session_id(request), 0) > time.monotonic()
+
+
+@api.get("/api/session")
+async def session(request: Request):
+    return {"enabled": bool(PASSWORD), "authenticated": authenticated(request)}
+
+
+@api.post("/api/login")
+async def login(data: Login, request: Request, response: Response):
+    if not PASSWORD:
+        raise HTTPException(404)
+    correct = secrets.compare_digest(
+        data.password.get_secret_value().encode(), PASSWORD.encode()
+    )
+    if not correct or data.username != "demo":
+        raise HTTPException(401, "Неверный логин или пароль")
+    now = time.monotonic()
+    sessions.pop(session_id(request), None)
+    for key in [key for key, expiry in sessions.items() if expiry <= now]:
+        del sessions[key]
+    if len(sessions) >= 500:
+        del sessions[min(sessions, key=sessions.get)]
+    token = secrets.token_urlsafe(32)
+    sessions[hashlib.sha256(token.encode()).hexdigest()] = now + SESSION_TTL
+    response.set_cookie(
+        COOKIE,
+        token,
+        max_age=SESSION_TTL,
+        httponly=True,
+        secure=os.getenv("SECURE_COOKIE") == "1" or request.url.scheme == "https",
+        samesite="lax",
+    )
+    return {"authenticated": True}
+
+
+@api.post("/api/logout")
+async def logout(request: Request, response: Response):
+    sessions.pop(session_id(request), None)
+    response.delete_cookie(COOKIE, httponly=True, samesite="lax")
+    return {"authenticated": False}
+
+
 @api.middleware("http")
 async def access(request: Request, call_next):
-    if PASSWORD:
-        import base64
-
-        token = "Basic " + base64.b64encode(("demo:" + PASSWORD).encode()).decode()
-        if not secrets.compare_digest(
-            request.headers.get("authorization", "").encode(), token.encode()
-        ):
-            return Response(
-                status_code=401,
-                headers={"WWW-Authenticate": 'Basic realm="Aviastar-TU Mail"'},
-            )
+    path = request.url.path
+    public = path in (
+        "/",
+        "/index.html",
+        "/api/session",
+        "/api/login",
+        "/api/logout",
+    ) or path.startswith("/assets/")
+    if not public and not authenticated(request):
+        return Response(status_code=401, headers={"Cache-Control": "no-store"})
     if request.method != "GET" and request.url.path.startswith("/api/"):
         if request.headers.get("X-Cargo") != "1":
             return Response(status_code=403)
@@ -342,7 +406,9 @@ def get(s, ident):
 
 
 @api.post("/api/mail/{ident}/retry")
-def retry(ident: int):
+def retry(ident: int, cloud: bool = False):
+    if cloud and not ai.cloud_available():
+        raise HTTPException(400, "Облачная обработка отключена")
     with lock, Session(db) as s, s.begin():
         m = get(s, ident)
         if s.scalar(select(Mail.id).where(Mail.linked == ident)):
@@ -356,7 +422,7 @@ def retry(ident: int):
         m.state = "queued"
         m.fields = None
         m.reason = ""
-        m.model = None
+        m.model = "responses" if cloud else None
         m.elapsed = None
         m.evidence = {}
         m.linked = None
@@ -431,6 +497,7 @@ def diagnostics():
     return dict(
         **status,
         mode=ai.MODE,
+        cloud_available=ai.cloud_available(),
         model=ai.MODEL if ai.MODE != "rules" else "Локальные правила",
         address=inbox.ADDRESS if inbox.HOST else "",
         total=len(times),

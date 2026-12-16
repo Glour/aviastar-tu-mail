@@ -1,6 +1,14 @@
+import "@fontsource-variable/manrope";
+import { Provider as TooltipProvider } from "@radix-ui/react-tooltip";
+import { MailPreview, Menu, MetricIcon } from "./controls";
 import { useEffect, useState, useRef, Fragment } from "react";
 import { createRoot } from "react-dom/client";
 import {
+  Eye,
+  EyeOff,
+  LogOut,
+  UserRound,
+  LockKeyhole,
   Inbox,
   Package,
   Settings2,
@@ -18,9 +26,7 @@ import {
   RefreshCw,
   CircleDot,
   Database,
-  ArrowLeftRight,
   Cpu,
-  Layers,
   CheckCheck,
 } from "lucide-react";
 import "./style.css";
@@ -54,6 +60,7 @@ type Row = {
   end: string;
 };
 type Info = {
+  cloud_available: boolean;
   mode: string;
   model: string;
   imap: string;
@@ -108,6 +115,11 @@ async function request(
       : { "X-Cargo": "1", "Content-Type": "application/json" },
     body: form ? body : JSON.stringify(body),
   });
+  if (response.status === 401 && path !== "login") {
+    window.dispatchEvent(new Event("session-ended"));
+  }
+  if (response.status === 429)
+    throw Error("Слишком много запросов. Попробуйте через минуту.");
   if (!response.ok) {
     const data = await response.json().catch(() => ({}));
     throw Error(
@@ -145,7 +157,150 @@ function Evidence({ text, row }: { text: string; row: Row }) {
     </>
   );
 }
-function App() {
+function Brand() {
+  return (
+    <>
+      {" "}
+      <svg viewBox="0 0 84 44" aria-hidden="true">
+        <path
+          d="M1 38 24 6h10l-2 32H21l1-6h-6l-4 6zm20-13h3l1-7zM38 10h25l-3 8h-7l-7 20H35l7-20h-7zm20 10h9l-3 10q0 3 3 2 2 0 3-3l3-9h9l-4 11q-3 9-14 8t-9-10z"
+          fill="#203d71"
+          fillRule="evenodd"
+        />
+        <path d="m60 1 4 4 19 2-1 2-15 1-7 6h-4l5-7-4-8z" fill="#ff6827" />
+      </svg>
+      <span>
+        Авиастар-ТУ <strong>Mail</strong>
+      </span>
+    </>
+  );
+}
+
+function SignIn({ onLogin }: { onLogin: () => void }) {
+  const [visible, reveal] = useState(false);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  return (
+    <main className="signin">
+      <div className="sky" aria-hidden="true" />
+      <div className="login-panel">
+        <form
+          className="login-form"
+          onSubmit={async (e) => {
+            e.preventDefault();
+            if (busy) return;
+            const data = Object.fromEntries(new FormData(e.currentTarget));
+            setBusy(true);
+            setError("");
+            try {
+              await request("login", data);
+              onLogin();
+            } catch (err) {
+              setError(
+                err instanceof TypeError
+                  ? "Нет связи с сервером. Попробуйте ещё раз."
+                  : (err as Error).message,
+              );
+            } finally {
+              setBusy(false);
+            }
+          }}
+        >
+          <div className="logo">
+            <Brand />
+          </div>
+          <h1>Вход в систему</h1>
+          <p>Обработка заявок на грузовые авиаперевозки</p>
+          <label htmlFor="username">Логин</label>
+          <div className="credential">
+            <UserRound />
+            <input
+              id="username"
+              name="username"
+              autoComplete="username"
+              placeholder="Введите логин"
+              required
+              autoCapitalize="none"
+              spellCheck={false}
+            />
+          </div>
+          <label htmlFor="password">Пароль</label>
+          <div className="credential">
+            <LockKeyhole />
+            <input
+              id="password"
+              name="password"
+              type={visible ? "text" : "password"}
+              autoComplete="current-password"
+              placeholder="Введите пароль"
+              required
+            />
+            <button
+              type="button"
+              onClick={() => reveal(!visible)}
+              aria-label={visible ? "Скрыть пароль" : "Показать пароль"}
+            >
+              {visible ? <EyeOff /> : <Eye />}
+            </button>
+          </div>
+          {error && <div role="alert">{error}</div>}
+          <button type="submit" className="primary" disabled={busy}>
+            {busy ? "Входим…" : "Войти"}
+            <ArrowRight />
+          </button>
+          <p className="demo-note">Демоверсия · Только для тестовых писем</p>
+        </form>
+      </div>
+    </main>
+  );
+}
+
+function Session() {
+  const [mode, setMode] = useState<
+    "loading" | "error" | "anonymous" | "private" | "local"
+  >("loading");
+  const check = () =>
+    request("session")
+      .then((r) =>
+        setMode(
+          !r.enabled ? "local" : r.authenticated ? "private" : "anonymous",
+        ),
+      )
+      .catch(() => setMode("error"));
+  useEffect(() => {
+    const end = () => setMode("anonymous");
+    window.addEventListener("session-ended", end);
+    check();
+    return () => window.removeEventListener("session-ended", end);
+  }, []);
+  if (mode === "loading") return null;
+  if (mode === "error")
+    return (
+      <div className="empty">
+        <p>Не удалось подключиться к серверу</p>
+        <button onClick={check}>Повторить</button>
+      </div>
+    );
+  if (mode === "anonymous")
+    return <SignIn onLogin={() => setMode("private")} />;
+  return (
+    <App
+      canLogout={mode === "private"}
+      onLogout={async () => {
+        await request("logout", {});
+        setMode("anonymous");
+      }}
+    />
+  );
+}
+
+function App({
+  canLogout,
+  onLogout,
+}: {
+  canLogout: boolean;
+  onLogout: () => Promise<void>;
+}) {
   const [rows, setRows] = useState<Row[]>([]),
     [info, setInfo] = useState<Info>(),
     [page, setPage] = useState(0),
@@ -183,7 +338,12 @@ function App() {
     refresh();
     const id = setInterval(refresh, 3000);
     const close = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setModal(0);
+      if (
+        e.key === "Escape" &&
+        !e.defaultPrevented &&
+        !document.querySelector(".menu-content")
+      )
+        setModal(0);
     };
     window.addEventListener("keydown", close);
     return () => {
@@ -226,6 +386,12 @@ function App() {
       await request("examples", {});
       go(0);
       setToast("Примеры загружены без дублей");
+    });
+  }
+  function retry(id: number, cloud = false) {
+    return run(async () => {
+      await request("mail/" + id + "/retry" + (cloud ? "?cloud=true" : ""), {});
+      setModal(0);
     });
   }
   function save(confirm: boolean) {
@@ -274,11 +440,27 @@ function App() {
             </span>
             <button onClick={() => go(2)}>
               <CircleDot />{" "}
-              {offline ? "Нет связи" : info ? info.model : "Подключение"}
+              {offline
+                ? "Нет связи"
+                : info
+                  ? info.model === "qwen3-4b-instruct-2507"
+                    ? "Qwen 4B"
+                    : info.model
+                  : "Подключение"}
             </button>
             <button onClick={() => go(2)}>
               <Mail /> Почта · {info?.imap}
             </button>
+            {canLogout && (
+              <button
+                aria-label="Выйти"
+                className="logout"
+                onClick={() => run(onLogout)}
+              >
+                <LogOut />
+                <span>Выйти</span>
+              </button>
+            )}
           </div>
         </div>
         <div className="wrap navigation">
@@ -287,20 +469,7 @@ function App() {
             onClick={() => go(0)}
             aria-label="Авиастар-ТУ Mail"
           >
-            <svg viewBox="0 0 84 44" aria-hidden="true">
-              <path
-                d="M1 38 24 6h10l-2 32H21l1-6h-6l-4 6zm20-13h3l1-7zM38 10h25l-3 8h-7l-7 20H35l7-20h-7zm20 10h9l-3 10q0 3 3 2 2 0 3-3l3-9h9l-4 11q-3 9-14 8t-9-10z"
-                fill="#203d71"
-                fillRule="evenodd"
-              />
-              <path
-                d="m60 1 4 4 19 2-1 2-15 1-7 6h-4l5-7-4-8z"
-                fill="#ff6827"
-              />
-            </svg>
-            <span>
-              Авиастар-ТУ <strong>Mail</strong>
-            </span>
+            <Brand />
           </button>
           <nav aria-label="Разделы">
             {names.map((n, i) => {
@@ -322,14 +491,17 @@ function App() {
         </div>
       </header>
       <main>
-        <article>
+        <article key={page}>
           {(offline ||
             info?.mode === "openai" ||
-            info?.mode === "responses") && (
+            info?.mode === "responses" ||
+            (canLogout && info?.mode === "local")) && (
             <div className="notice">
               {offline
                 ? "Нет связи с сервером"
-                : "Демо для тестовых писем. Тема и текст передаются в OpenAI. Все участники видят общую переписку."}
+                : info?.mode === "local"
+                  ? "Общий демоящик. Используйте только тестовые письма. Новые письма обрабатываются на сервере локально."
+                  : "Демо для тестовых писем. Тема и текст передаются в OpenAI. Все участники видят общую переписку."}
             </div>
           )}
           <div className="bar">
@@ -386,7 +558,6 @@ function App() {
               <div className="cards">
                 {["Все письма", "Новые заявки", "Уточнения", "Прочие"].map(
                   (name, i) => {
-                    const Icon = [Mail, Package, ArrowLeftRight, Layers][i];
                     return (
                       <button
                         key={name}
@@ -397,10 +568,11 @@ function App() {
                             ? " selected"
                             : "")
                         }
+                        aria-pressed={filter === (cats[i - 1] || "")}
                         onClick={() => setFilter(cats[i - 1] || "")}
                       >
                         <i>
-                          <Icon size={21} />
+                          <MetricIcon index={i} />
                         </i>
                         <div>
                           {name}
@@ -440,22 +612,25 @@ function App() {
                     onChange={(e) => setSearch(e.target.value)}
                   />
                 </label>
-                <select
-                  aria-label="Статус"
+                <Menu
+                  label="Статус"
                   value={state}
-                  onChange={(e) => setState(e.target.value)}
-                >
-                  <option value="">Все статусы</option>
-                  {[
-                    "Готово",
-                    "На проверку",
-                    "Подтверждено",
-                    "В обработке",
-                    "Ошибка",
-                  ].map((x) => (
-                    <option key={x}>{x}</option>
-                  ))}
-                </select>
+                  change={setState}
+                  options={[
+                    { value: "", label: "Все статусы" },
+                    ...[
+                      "Готово",
+                      "На проверку",
+                      "Подтверждено",
+                      "В обработке",
+                      "Ошибка",
+                    ].map((x, i) => ({
+                      value: x,
+                      label: x,
+                      tone: ["green", "amber", "green", "neutral", "red"][i],
+                    })),
+                  ]}
+                />
                 {page === 1 ? (
                   <input
                     type="date"
@@ -527,20 +702,26 @@ function App() {
                         return (
                           <tr key={r.id} onClick={() => open(r)}>
                             <td>
-                              <button className="subject">
-                                <i>{page ? <Package /> : <Mail />}</i>
-                                <div>
-                                  <strong>
-                                    {page ? "№ " + r.id : title(r)}
-                                  </strong>
-                                  <p>
-                                    {r.sender || r.source} ·{" "}
-                                    {r.received
-                                      ? format(r.received)
-                                      : "№ " + r.id}
-                                  </p>
-                                </div>
-                              </button>
+                              <MailPreview
+                                sender={r.sender || r.source + " · № " + r.id}
+                                subject={r.subject}
+                                body={r.body}
+                              >
+                                <button className="subject">
+                                  <i>{page ? <Package /> : <Mail />}</i>
+                                  <div>
+                                    <strong>
+                                      {page ? "№ " + r.id : title(r)}
+                                    </strong>
+                                    <p>
+                                      {r.sender || r.source} ·{" "}
+                                      {r.received
+                                        ? format(r.received)
+                                        : "№ " + r.id}
+                                    </p>
+                                  </div>
+                                </button>
+                              </MailPreview>
                             </td>
                             {!page && (
                               <td>
@@ -762,6 +943,23 @@ function App() {
                         )}
                       </pre>
                     </details>
+                    {info?.cloud_available &&
+                      !pending(row) &&
+                      row.state !== "confirmed" && (
+                        <details key={row.id} className="cloud-option">
+                          <summary>Повторить анализ в облаке</summary>
+                          <p>
+                            Тема и текст этого письма будут отправлены в OpenAI.
+                            Предыдущий результат останется в истории.
+                          </p>
+                          <button
+                            disabled={busy}
+                            onClick={() => retry(row.id, true)}
+                          >
+                            Отправить в OpenAI
+                          </button>
+                        </details>
+                      )}
                     {row.history.length > 0 && (
                       <details>
                         <summary>История изменений</summary>
@@ -797,21 +995,18 @@ function App() {
                         <fieldset disabled={row.state === "confirmed"}>
                           <label>
                             Категория
-                            <select
-                              value={edit.category}
-                              onChange={(e) =>
-                                setEdit({
-                                  ...edit,
-                                  category: e.target.value as Cat,
-                                })
+                            <Menu
+                              label="Категория"
+                              disabled={row.state === "confirmed"}
+                              value={edit.category || "new_request"}
+                              change={(v) =>
+                                setEdit({ ...edit, category: v as Cat })
                               }
-                            >
-                              {cats.map((c) => (
-                                <option key={c} value={c}>
-                                  {labels[c]}
-                                </option>
-                              ))}
-                            </select>
+                              options={cats.map((c) => ({
+                                value: c,
+                                label: labels[c],
+                              }))}
+                            />
                           </label>
                           {edit.category !== "other" && (
                             <div className="fields">
@@ -851,21 +1046,39 @@ function App() {
                           {edit.category === "request_update" && (
                             <label>
                               Исходная заявка
-                              <select
-                                value={linked || ""}
-                                onChange={(e) =>
-                                  setLinked(Number(e.target.value) || null)
-                                }
-                              >
-                                <option value="">Выберите заявку</option>
-                                {orders
-                                  .filter((x) => x.id !== row.id)
-                                  .map((x) => (
-                                    <option key={x.id} value={x.id}>
-                                      №{x.id} · {title(x).slice(0, 44)}
-                                    </option>
-                                  ))}
-                              </select>
+                              <Menu
+                                label="Исходная заявка"
+                                disabled={row.state === "confirmed"}
+                                value={linked ? String(linked) : ""}
+                                change={(v) => setLinked(Number(v) || null)}
+                                options={[
+                                  { value: "", label: "Выберите заявку" },
+                                  ...orders
+                                    .filter((x) => x.id !== row.id)
+                                    .map((x) => ({
+                                      value: String(x.id),
+                                      label:
+                                        "№" +
+                                        x.id +
+                                        " · " +
+                                        [
+                                          x.fields?.origin || "?",
+                                          "→",
+                                          x.fields?.destination || "?",
+                                          x.fields?.weight_kg
+                                            ? "· " +
+                                              num(x.fields.weight_kg) +
+                                              " кг"
+                                            : "",
+                                          x.fields?.cargo
+                                            ? "· " + x.fields.cargo
+                                            : "",
+                                        ]
+                                          .filter(Boolean)
+                                          .join(" "),
+                                    })),
+                                ]}
+                              />
                             </label>
                           )}
                         </fieldset>
@@ -873,17 +1086,13 @@ function App() {
                           <div className="actions">
                             <button
                               aria-label="Повторный анализ"
-                              title="Повторный анализ"
-                              disabled={busy}
-                              onClick={() =>
-                                run(async () => {
-                                  await request(
-                                    "mail/" + row.id + "/retry",
-                                    {},
-                                  );
-                                  setModal(0);
-                                })
+                              title={
+                                info?.mode === "local"
+                                  ? "Повторить локально"
+                                  : "Повторный анализ"
                               }
+                              disabled={busy}
+                              onClick={() => retry(row.id)}
                             >
                               <RefreshCw />
                             </button>
@@ -924,4 +1133,8 @@ function App() {
     </div>
   );
 }
-createRoot(document.getElementById("root")!).render(<App />);
+createRoot(document.getElementById("root")!).render(
+  <TooltipProvider delayDuration={270} skipDelayDuration={100}>
+    <Session />
+  </TooltipProvider>,
+);

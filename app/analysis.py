@@ -15,9 +15,20 @@ BASE = (
     else os.getenv("LOCAL_URL", "http://host.docker.internal:1234/v1").rstrip("/")
 )
 KEY = os.getenv("OPENAI_API_KEY" if MODE == "openai" else "LOCAL_KEY", "")
+RESPONSES_URL = os.getenv("RESPONSES_URL", "").rstrip("/")
+RESPONSES_TOKEN = os.getenv("RESPONSES_TOKEN", "")
+RESPONSES_MODEL = os.getenv("RESPONSES_MODEL", "")
 if MODE == "responses":
-    BASE = os.getenv("RESPONSES_URL", "").rstrip("/")
-    KEY = os.getenv("RESPONSES_TOKEN", "")
+    BASE = RESPONSES_URL
+    KEY = RESPONSES_TOKEN
+
+
+def cloud_available():
+    return MODE == "local" and bool(
+        RESPONSES_URL and RESPONSES_TOKEN and RESPONSES_MODEL
+    )
+
+
 Category = Literal["new_request", "request_update", "other"]
 
 
@@ -59,41 +70,49 @@ def client():
         MODE != "local" and not (KEY and BASE)
     ):
         raise ValueError("configuration")
+    return api_client(BASE, KEY, timeout=180 if MODE == "local" else 90)
+
+
+def api_client(url, key, timeout=90):
     return httpx.Client(
-        base_url=BASE + "/",
-        timeout=90,
+        base_url=url + "/",
+        timeout=timeout,
         trust_env=False,
-        headers={"Authorization": f"Bearer {KEY}"} if KEY else {},
+        headers={"Authorization": f"Bearer {key}"} if key else {},
     )
+
+
+def extract_responses(text, model, connection):
+    payload = {
+        "model": model,
+        "input": text,
+        "instructions": PROMPT,
+        "store": False,
+        "text": {
+            "format": {
+                "type": "json_schema",
+                "name": "freight",
+                "strict": True,
+                "schema": Extraction.model_json_schema(),
+            }
+        },
+    }
+    with connection as c:
+        obj = c.post("responses", json=payload).raise_for_status().json()
+    content = obj.get("output_text") or next(
+        part["text"]
+        for item in obj.get("output", [])
+        for part in item.get("content", [])
+        if part.get("type") == "output_text"
+    )
+    return Extraction.model_validate_json(content), obj.get("usage", {})
 
 
 def extract(text):
     if MODE == "rules":
         return rules(text), {}
     if MODE == "responses":
-        payload = {
-            "model": MODEL,
-            "input": text,
-            "instructions": PROMPT,
-            "store": False,
-            "text": {
-                "format": {
-                    "type": "json_schema",
-                    "name": "freight",
-                    "strict": True,
-                    "schema": Extraction.model_json_schema(),
-                }
-            },
-        }
-        with client() as c:
-            obj = c.post("responses", json=payload).raise_for_status().json()
-        content = obj.get("output_text") or next(
-            part["text"]
-            for item in obj.get("output", [])
-            for part in item.get("content", [])
-            if part.get("type") == "output_text"
-        )
-        return Extraction.model_validate_json(content), obj.get("usage", {})
+        return extract_responses(text, MODEL, client())
     payload = dict(
         model=MODEL,
         temperature=0,
@@ -243,7 +262,7 @@ CITIES = {
 }
 
 
-def analyze(text):
+def analyze(text, *, cloud=False):
     if INJECTION.search(text):
         return (
             Result(category="other"),
@@ -252,7 +271,14 @@ def analyze(text):
             {},
         )
 
-    raw, usage = extract(text)
+    if cloud:
+        if not cloud_available():
+            raise ValueError("Cloud analysis is disabled")
+        raw, usage = extract_responses(
+            text, RESPONSES_MODEL, api_client(RESPONSES_URL, RESPONSES_TOKEN)
+        )
+    else:
+        raw, usage = extract(text)
     # Distinguish acknowledgement of documents from an amendment to a booking.
     if (
         raw.category == "request_update"

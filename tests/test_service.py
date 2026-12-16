@@ -20,6 +20,9 @@ def client(tmp_path, monkeypatch):
     )
     main.Base.metadata.create_all(engine)
     monkeypatch.setattr(main, "db", engine)
+    monkeypatch.setattr(inbox, "HOST", "")
+    monkeypatch.setattr(ai, "RESPONSES_MODEL", "")
+    monkeypatch.delenv("SECURE_COOKIE", raising=False)
     monkeypatch.setattr(main, "PASSWORD", "")
     monkeypatch.setattr(ai, "MODE", "rules")
     with TestClient(main.api, headers={"X-Cargo": "1"}) as c:
@@ -193,7 +196,49 @@ def test_api_budget_and_auth(client, monkeypatch):
     assert client.post("/api/examples", headers={"X-Cargo": ""}).status_code == 403
     monkeypatch.setattr(main, "PASSWORD", "test")
     assert client.get("/api/mail").status_code == 401
-    assert client.get("/api/mail", auth=("demo", "test")).is_success
+    assert client.get("/api/mail", auth=("demo", "test")).status_code == 401
+
+
+def test_login_logout(client, monkeypatch):
+    monkeypatch.setattr(main, "PASSWORD", "test")
+    monkeypatch.setattr(main, "sessions", {})
+    assert client.get("/api/session").json() == {
+        "enabled": True,
+        "authenticated": False,
+    }
+    for path in ("/api/mail", "/api/export", "/docs", "/openapi.json", "/api/status"):
+        response = client.get(path)
+        assert (
+            response.status_code == 401 and "WWW-Authenticate" not in response.headers
+        )
+    for name, pw in (("bad", "test"), ("demo", "bad")):
+        response = client.post("/api/login", json={"username": name, "password": pw})
+        assert (
+            response.status_code == 401 and "WWW-Authenticate" not in response.headers
+        )
+    data = {"username": "demo", "password": "test"}
+    assert (
+        client.post("/api/login", json=data, headers={"X-Cargo": ""}).status_code == 403
+    )
+    response = client.post("/api/login", json=data)
+    assert "HttpOnly" in response.headers["set-cookie"]
+    assert client.get("/api/mail").is_success
+    token = client.cookies[main.COOKIE]
+    assert client.post("/api/logout").is_success
+    client.cookies.set(main.COOKIE, token)
+    assert client.get("/api/mail").status_code == 401
+
+
+def test_secure_expiring_cookie(client, monkeypatch):
+    monkeypatch.setattr(main, "PASSWORD", "test")
+    monkeypatch.setattr(main, "sessions", {})
+    monkeypatch.setenv("SECURE_COOKIE", "1")
+    response = client.post("/api/login", json={"username": "demo", "password": "test"})
+    assert "Secure" in response.headers["set-cookie"]
+    assert client.get("https://testserver/api/session").json()["authenticated"]
+    for key in main.sessions:
+        main.sessions[key] = 0
+    assert not client.get("https://testserver/api/session").json()["authenticated"]
 
 
 def test_imap_cursor_retention(client):
@@ -321,3 +366,42 @@ def test_responses_adapter(monkeypatch):
         ),
     )
     assert ai.analyze(cases[0][0])[0].weight_kg == 12000
+
+
+def test_cloud_retry_is_explicit(client, monkeypatch):
+    client.post("/api/mail", json={"body": cases[0][0]})
+    drain()
+    url = "/api/mail/1/retry?cloud=true"
+    assert client.post(url).status_code == 400
+    assert rows(client)[0]["fields"]["weight_kg"] == 12000
+    monkeypatch.setattr(ai, "MODE", "local")
+    monkeypatch.setattr(ai, "RESPONSES_MODEL", "test-cloud")
+    monkeypatch.setattr(ai, "RESPONSES_URL", "https://test/v1")
+    monkeypatch.setattr(ai, "RESPONSES_TOKEN", "test")
+    calls = []
+
+    def mock(url, key, **kwargs):
+        assert (url, key) == ("https://test/v1", "test")
+
+        def respond(req):
+            calls.append(req.url.path)
+            return httpx.Response(
+                200, json={"output_text": ai.rules(cases[0][0]).model_dump_json()}
+            )
+
+        return httpx.Client(base_url=url + "/", transport=httpx.MockTransport(respond))
+
+    monkeypatch.setattr(ai, "api_client", mock)
+    assert client.get("/api/status").json()["cloud_available"]
+    assert client.post(url).is_success
+    drain()
+    assert rows(client)[0]["model"] == "responses / test-cloud"
+    monkeypatch.setattr(ai, "extract", lambda text: (ai.rules(text), {}))
+    assert client.post("/api/mail/1/retry").is_success
+    drain()
+    assert rows(client)[0]["model"].startswith("local / ")
+    monkeypatch.setattr(main, "LIMIT", 1)
+    assert client.post(url).is_success
+    drain()
+    assert "лимит" in rows(client)[0]["reason"]
+    assert calls == ["/v1/responses"]
