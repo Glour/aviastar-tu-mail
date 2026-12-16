@@ -1,7 +1,8 @@
 import "@fontsource-variable/manrope";
+import { Presence } from "@radix-ui/react-presence";
 import { Provider as TooltipProvider } from "@radix-ui/react-tooltip";
 import { MailPreview, Menu, MetricIcon } from "./controls";
-import { useEffect, useState, useRef, Fragment } from "react";
+import { useEffect, useLayoutEffect, useState, useRef, Fragment } from "react";
 import { createRoot } from "react-dom/client";
 import {
   Eye,
@@ -294,6 +295,35 @@ function Session() {
   );
 }
 
+// Keep the current content on screen until Radix finishes the exit animation.
+function useOverlay<T>(initial: T) {
+  const [content, setContent] = useState(initial);
+  const [visible, setVisible] = useState(false);
+  function show(value: T) {
+    if (value !== initial) setContent(value);
+    setVisible(value !== initial);
+  }
+  return [content, show, visible] as const;
+}
+
+function useTabIndicator(page: number) {
+  const ref = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const nav = ref.current!;
+    const tab = nav.querySelector<HTMLElement>('[aria-current="page"]')!;
+    const measure = () => {
+      nav.style.setProperty("--tab-left", tab.offsetLeft + "px");
+      nav.style.setProperty("--tab-width", tab.offsetWidth + "px");
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(nav);
+    nav.querySelectorAll("button").forEach((el) => observer.observe(el));
+    return () => observer.disconnect();
+  }, [page]);
+  return ref;
+}
+
 function App({
   canLogout,
   onLogout,
@@ -308,10 +338,11 @@ function App({
     [search, setSearch] = useState(""),
     [state, setState] = useState(""),
     [day, setDay] = useState("");
-  const [modal, setModal] = useState(0),
+  const nav = useTabIndicator(page);
+  const [modal, setModal, dialogOpen] = useOverlay(0),
     [edit, setEdit] = useState<Partial<Fields>>({}),
     [linked, setLinked] = useState<number | null>(null),
-    [toast, setToast] = useState(""),
+    [toast, setToast, toastOpen] = useOverlay(""),
     [busy, setBusy] = useState(false),
     [offline, setOffline] = useState(false);
   const file = useRef<HTMLInputElement>(null);
@@ -352,10 +383,10 @@ function App({
     };
   }, []);
   useEffect(() => {
-    if (!toast) return;
+    if (!toastOpen) return;
     const t = setTimeout(() => setToast(""), 4000);
     return () => clearTimeout(t);
-  }, [toast]);
+  }, [toast, toastOpen]);
   async function run(fn: () => Promise<unknown>) {
     if (busy) return;
     setBusy(true);
@@ -432,6 +463,13 @@ function App({
   ];
   return (
     <div className="shell">
+      {busy && (
+        <div
+          className="request-progress"
+          role="progressbar"
+          aria-label="Выполняется запрос"
+        />
+      )}
       <header>
         <div className="utility">
           <div className="wrap">
@@ -471,7 +509,7 @@ function App({
           >
             <Brand />
           </button>
-          <nav aria-label="Разделы">
+          <nav ref={nav} aria-label="Разделы">
             {names.map((n, i) => {
               const Icon = icons[i];
               return (
@@ -576,7 +614,7 @@ function App({
                         </i>
                         <div>
                           {name}
-                          <strong>{counts[i]}</strong>
+                          <strong key={counts[i]}>{counts[i]}</strong>
                         </div>
                       </button>
                     );
@@ -696,7 +734,7 @@ function App({
                         ))}
                       </tr>
                     </thead>
-                    <tbody>
+                    <tbody key={[filter, state, day].join("|")}>
                       {shown.map((r) => {
                         const f = r.fields;
                         return (
@@ -765,7 +803,10 @@ function App({
                               )}
                             </td>
                             <td>
-                              <span className="stat">
+                              <span
+                                key={status(r)}
+                                className={pending(r) ? "stat pending" : "stat"}
+                              >
                                 <span
                                   className={
                                     "dot " +
@@ -838,9 +879,11 @@ function App({
           )}
         </article>
       </main>
-      {modal !== 0 && (
+      <Presence present={dialogOpen}>
         <div
           className="shade"
+          data-state={dialogOpen ? "open" : "closed"}
+          inert={!dialogOpen}
           onMouseDown={(e) => {
             if (e.currentTarget === e.target) setModal(0);
           }}
@@ -986,7 +1029,10 @@ function App({
                       <Cpu />
                       Результат анализа
                     </h3>
-                    <p>{row.reason || status(row)}</p>
+                    <p className={pending(row) ? "pending" : undefined}>
+                      {pending(row) && <span className="dot" />}{" "}
+                      {row.reason || status(row)}
+                    </p>
                     {!!row.issues.length && (
                       <div className="notice">{row.issues.join(" · ")}</div>
                     )}
@@ -1124,12 +1170,16 @@ function App({
             )}
           </section>
         </div>
-      )}
-      {toast && (
-        <div role="status" className="toast">
+      </Presence>
+      <Presence present={toastOpen}>
+        <div
+          role="status"
+          className="toast"
+          data-state={toastOpen ? "open" : "closed"}
+        >
           {toast}
         </div>
-      )}
+      </Presence>
     </div>
   );
 }

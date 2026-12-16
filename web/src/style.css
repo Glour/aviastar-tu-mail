@@ -7,6 +7,7 @@
   font-variant-numeric: tabular-nums;
   color: #172944;
   background: #f2f4f6;
+  --ease: cubic-bezier(0.22, 0.72, 0.24, 1);
   --blue: #1c396a;
   --line: #e1e7f0;
   --gray: #687990;
@@ -150,7 +151,7 @@ nav button {
 }
 nav button:hover,
 nav button.active {
-  border-bottom: 3px solid #ff6827;
+  border-bottom: 3px solid transparent;
   color: #d64b0b;
 }
 nav b {
@@ -994,7 +995,7 @@ textarea:focus {
 }
 .menu-trigger > svg {
   color: #66778d;
-  transition: transform 140ms ease;
+  transition: transform 240ms var(--ease);
   width: 16px;
   height: 16px;
 }
@@ -1021,7 +1022,7 @@ textarea:focus {
   max-height: min(350px, var(--radix-select-content-available-height));
   overflow: hidden;
   transform-origin: var(--radix-select-content-transform-origin);
-  animation: appear 120ms ease-out;
+  animation: pop-in 230ms var(--ease);
 }
 .menu-item {
   display: flex;
@@ -1081,7 +1082,7 @@ textarea:focus {
   font-size: 14px;
   line-height: 1.6;
   overflow-wrap: anywhere;
-  animation: appear 0.14s ease-out;
+  animation: pop-in 240ms var(--ease);
   transform-origin: var(--radix-tooltip-content-transform-origin);
   max-height: min(440px, calc(100dvh - 40px));
   overflow: auto;
@@ -1161,39 +1162,233 @@ h3 {
 .logo {
   font-weight: 800;
 }
+/* Transitions follow the action. Refreshes keep the same DOM keys. */
+nav {
+  position: relative;
+}
+nav::after {
+  content: "";
+  position: absolute;
+  inset: auto auto 0 0;
+  width: var(--tab-width, 0);
+  height: 3px;
+  background: #ff6827;
+  border-radius: 3px 3px 0 0;
+  transform: translateX(var(--tab-left, 0));
+  transition:
+    transform 340ms var(--ease),
+    width 300ms var(--ease);
+  pointer-events: none;
+}
+nav b,
+.search,
+.credential,
+.subject strong,
+.dialog input {
+  transition:
+    background-color 200ms,
+    color 180ms,
+    border-color 200ms,
+    box-shadow 200ms;
+}
+article > .bar,
+article > .notice,
+.login-form,
+.empty {
+  animation: rise 320ms var(--ease) backwards;
+}
+article > section,
+.settings > button {
+  animation: rise 340ms var(--ease) 55ms backwards;
+}
+.cards .card,
+.settings section {
+  animation: rise 320ms var(--ease) backwards;
+}
+:is(.cards, .settings) > :nth-child(2) {
+  animation-delay: 35ms;
+}
+:is(.cards, .settings) > :nth-child(3) {
+  animation-delay: 70ms;
+}
+:is(.cards, .settings) > :nth-child(4) {
+  animation-delay: 105ms;
+}
+.card strong {
+  animation: count-in 300ms var(--ease);
+}
+.card.selected svg {
+  animation: select-icon 360ms var(--ease);
+}
 tbody tr {
-  transition: background-color 0.12s;
+  transition: background-color 180ms;
+  animation: row-in 270ms var(--ease) backwards;
 }
-button:active:not(:disabled) {
-  transform: translateY(1px);
+tbody tr:nth-child(2) {
+  animation-delay: 24ms;
 }
-article,
-.login-form {
-  animation: appear 0.17s ease-out;
+tbody tr:nth-child(3) {
+  animation-delay: 48ms;
+}
+tbody tr:nth-child(n + 4) {
+  animation-delay: 72ms;
+}
+.stat {
+  animation: fade 260ms ease-out;
 }
 .shade {
-  animation: fade 0.12s ease-out;
+  animation: fade 230ms ease-out;
 }
-.dialog,
+.dialog {
+  animation: open-dialog 330ms var(--ease);
+}
+.shade[data-state="closed"] {
+  animation: fade-out 200ms ease-in forwards;
+}
+.shade[data-state="closed"] .dialog {
+  animation: close-dialog 200ms ease-in forwards;
+}
 .toast {
-  animation: fade 0.16s ease-out;
+  animation: rise 320ms var(--ease);
 }
-@keyframes appear {
+.toast[data-state="closed"] {
+  animation: sink 200ms ease-in forwards;
+}
+details[open] > :not(summary) {
+  animation: rise 260ms var(--ease);
+}
+.request-progress {
+  position: fixed;
+  inset: 0 0 auto;
+  height: 4px;
+  z-index: 60;
+  background: #ffc096;
+  overflow: hidden;
+  pointer-events: none;
+  animation: fade 160ms 120ms backwards;
+}
+.request-progress::after {
+  content: "";
+  display: block;
+  width: 40%;
+  height: 100%;
+  background: #e44c08;
+  animation: progress 1150ms ease-in-out infinite;
+}
+.pending .dot {
+  background: #e97628;
+  animation: pulse 1500ms ease-out infinite;
+}
+@keyframes rise {
   from {
     opacity: 0;
-    transform: translateY(4px);
+    translate: 0 14px;
   }
+}
+@keyframes sink {
   to {
-    opacity: 1;
-    transform: translateY(0);
+    opacity: 0;
+    translate: 0 12px;
+  }
+}
+@keyframes row-in {
+  from {
+    opacity: 0.1;
+    transform: translateY(8px);
+  }
+}
+@keyframes count-in {
+  from {
+    opacity: 0.25;
+    translate: 0 7px;
+  }
+}
+@keyframes select-icon {
+  0% {
+    transform: scale(0.88);
+  }
+  55% {
+    transform: scale(1.13) rotate(-5deg);
+  }
+}
+@keyframes open-dialog {
+  from {
+    opacity: 0;
+    transform: translateY(22px) scale(0.97);
+  }
+}
+@keyframes close-dialog {
+  to {
+    transform: translateY(10px) scale(0.985);
+  }
+}
+@keyframes pop-in {
+  from {
+    opacity: 0;
+    transform: scale(0.955) translateY(5px);
   }
 }
 @keyframes fade {
   from {
     opacity: 0;
   }
+}
+@keyframes fade-out {
   to {
-    opacity: 1;
+    opacity: 0;
+  }
+}
+@keyframes progress {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(250%);
+  }
+}
+@keyframes pulse {
+  from {
+    box-shadow: 0 0 0 0 #f4772c73;
+  }
+  75%,
+  to {
+    box-shadow: 0 0 0 6px #f4772c00;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  button:active:not(:disabled) {
+    transform: scale(0.975);
+    transition-duration: 80ms;
+  }
+  .subject i,
+  td:last-child svg,
+  .primary > svg {
+    transition:
+      transform 250ms var(--ease),
+      background-color 200ms,
+      color 200ms;
+  }
+  tbody tr:hover .subject i {
+    background: #ffede2;
+    color: #dc5514;
+    transform: translateX(3px);
+  }
+  tbody tr:hover td:last-child svg,
+  .primary:hover > .lucide-arrow-right {
+    transform: translateX(4px);
+    color: #ed6020;
+  }
+  .primary:hover > .lucide-arrow-right {
+    color: inherit;
+  }
+  .primary:hover > .lucide-plus {
+    transform: rotate(90deg);
+  }
+  .primary:hover:not(:disabled) {
+    box-shadow: 0 4px 12px #cd470827;
+  }
+  .dialog .bar button:hover {
+    transform: rotate(90deg);
   }
 }
 @media (max-width: 760px) {
